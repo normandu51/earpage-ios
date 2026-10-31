@@ -1,0 +1,9 @@
+# Generated web bundle. Deploy it from EarPageReact with:
+#   npm run sync:native -- --target ios
+EarPageWeb/www/*
+!EarPageWeb/www/.gitkeep
+
+# Xcode user state
+xcuserdata/
+*.xcuserstate
+.DS_Store
