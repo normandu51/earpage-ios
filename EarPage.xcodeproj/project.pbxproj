@@ -13,6 +13,7 @@
 /* Begin PBXFileReference section */
 		000000000000000000000120 /* EarPage.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = EarPage.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		000000000000000000000200 /* EarPageWeb/www */ = {isa = PBXFileReference; lastKnownFileType = folder; path = EarPageWeb/www; sourceTree = "<group>"; };
+		000000000000000000000300 /* EarPageInfo.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = EarPageInfo.plist; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFileSystemSynchronizedRootGroup section */
@@ -37,6 +38,7 @@
 			children = (
 				000000000000000000000010 /* EarPage */,
 				000000000000000000000200 /* EarPageWeb/www */,
+				000000000000000000000300 /* EarPageInfo.plist */,
 				000000000000000000000020 /* Products */,
 			);
 			sourceTree = "<group>";
@@ -264,7 +266,9 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = EarPageInfo.plist;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "EarPage uses the microphone to record your speaking practice.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "EarPage uses speech recognition to rate your reading practice on this device.";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;
@@ -303,7 +307,9 @@
 				ENABLE_PREVIEWS = YES;
 				ENABLE_USER_SELECTED_FILES = readonly;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = EarPageInfo.plist;
 				INFOPLIST_KEY_NSMicrophoneUsageDescription = "EarPage uses the microphone to record your speaking practice.";
+				INFOPLIST_KEY_NSSpeechRecognitionUsageDescription = "EarPage uses speech recognition to rate your reading practice on this device.";
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphoneos*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSceneManifest_Generation[sdk=iphonesimulator*]" = YES;
 				"INFOPLIST_KEY_UIApplicationSupportsIndirectInputEvents[sdk=iphoneos*]" = YES;

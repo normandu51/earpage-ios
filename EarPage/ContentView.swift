@@ -54,6 +54,12 @@ private struct WebView: UIViewRepresentable {
         coordinator.recorder = recorder
         recorder.register()
 
+        let assessment = AssessmentCapability(bridge: bridge) { [weak recorder] sessionId in
+            recorder?.recording(for: sessionId)
+        }
+        coordinator.assessment = assessment
+        assessment.register()
+
         webView.onSafeAreaChange = { [weak coordinator, weak webView] insets in
             guard let coordinator, let webView else { return }
             coordinator.safeAreaDidChange(insets, in: webView)
@@ -70,6 +76,7 @@ private struct WebView: UIViewRepresentable {
     final class Coordinator: NSObject, WKNavigationDelegate {
         var bridge: BridgeHost?
         var recorder: RecorderCapability?
+        var assessment: AssessmentCapability?
         var controller: WKUserContentController?
 
         private var wwwDirectory: URL?

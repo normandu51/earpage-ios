@@ -22,6 +22,21 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
         }
     }
 
+    /// Audio session configuration for captures and for take playback.
+    private struct SessionConfiguration {
+        let category: AVAudioSession.Category
+        let mode: AVAudioSession.Mode
+        let options: AVAudioSession.CategoryOptions
+
+        static var recording: SessionConfiguration {
+            SessionConfiguration(category: .playAndRecord, mode: .default, options: [.defaultToSpeaker])
+        }
+
+        static var playback: SessionConfiguration {
+            SessionConfiguration(category: .playback, mode: .default, options: [])
+        }
+    }
+
     private let bridge: BridgeHost
     private var recorder: AVAudioRecorder?
     private var player: AVAudioPlayer?
@@ -33,39 +48,67 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
     private var lastRecording: RecordingResult?
     private var pendingStop: BridgeHost.Completion?
     private var isRequestingPermission = false
+    private var isStarting = false
+    private var startGeneration = 0
+    private var playGeneration = 0
 
     init(bridge: BridgeHost) {
         self.bridge = bridge
     }
 
+    // MARK: - Bridge
+
     func register() {
-        bridge.register("recorder.isAvailable") { [weak self] _ in
-            self?.availability() ?? [:]
+        registerValue("recorder.isAvailable", fallback: [String: Any]()) { $0.availability() }
+        registerValue("recorder.cancel", fallback: ["cancelled": true]) { $0.cancel() }
+        registerValue("recorder.stopPlayback", fallback: ["stopped": true]) { $0.stopPlayback() }
+        registerAsync("recorder.requestPermission", unavailable: "Recorder") { recorder, _, complete in
+            recorder.requestPermission(complete)
         }
-        bridge.registerAsync("recorder.requestPermission") { [weak self] _, complete in
-            self?.requestPermission(complete)
+        registerAsync("recorder.start", unavailable: "Recorder") { recorder, params, complete in
+            recorder.start(params, completion: complete)
         }
-        bridge.register("recorder.start") { [weak self] params in
-            guard let self else { throw BridgeFailure(code: "INTERNAL", message: "Recorder unavailable") }
-            return try self.start(params)
+        registerAsync("recorder.stop", unavailable: "Recorder") { recorder, params, complete in
+            recorder.stop(params, complete: complete)
         }
-        bridge.registerAsync("recorder.stop") { [weak self] params, complete in
+        registerAsync("recorder.play", unavailable: "Player") { recorder, params, complete in
+            recorder.play(params, completion: complete)
+        }
+    }
+
+    private func registerValue(
+        _ method: String,
+        fallback: Any,
+        _ handler: @escaping (RecorderCapability) -> Any
+    ) {
+        bridge.register(method) { [weak self] _ in
+            guard let self else { return fallback }
+            return handler(self)
+        }
+    }
+
+    private func registerAsync(
+        _ method: String,
+        unavailable subject: String,
+        _ handler: @escaping (RecorderCapability, Any?, @escaping BridgeHost.Completion) -> Void
+    ) {
+        bridge.registerAsync(method) { [weak self] params, complete in
             guard let self else {
-                complete(nil, BridgeFailure(code: "INTERNAL", message: "Recorder unavailable"))
+                complete(nil, Failure.unavailable(subject))
                 return
             }
-            self.stop(params, complete: complete)
+            handler(self, params, complete)
         }
-        bridge.register("recorder.cancel") { [weak self] _ in
-            self?.cancel() ?? ["cancelled": true]
-        }
-        bridge.register("recorder.play") { [weak self] params in
-            guard let self else { throw BridgeFailure(code: "INTERNAL", message: "Player unavailable") }
-            return try self.play(params)
-        }
-        bridge.register("recorder.stopPlayback") { [weak self] _ in
-            self?.stopPlayback() ?? ["stopped": true]
-        }
+    }
+
+    private static func parameter(from params: Any?, _ key: String) -> Any? {
+        (params as? [String: Any])?[key]
+    }
+
+    // MARK: - Permission
+
+    private var hasRecordPermission: Bool {
+        AVAudioApplication.shared.recordPermission == .granted
     }
 
     private func availability() -> [String: Any] {
@@ -81,77 +124,134 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
         }
     }
 
+    private static func permissionPayload(_ granted: Bool) -> [String: Any] {
+        ["permission": granted ? "granted" : "denied"]
+    }
+
     private func requestPermission(_ complete: @escaping BridgeHost.Completion) {
         switch AVAudioApplication.shared.recordPermission {
         case .granted:
-            complete(["permission": "granted"], nil)
+            complete(Self.permissionPayload(true), nil)
         case .denied:
-            complete(["permission": "denied"], nil)
+            complete(Self.permissionPayload(false), nil)
         case .undetermined:
             guard !isRequestingPermission else {
-                complete(nil, BridgeFailure(code: "PERMISSION_REQUEST_IN_PROGRESS", message: "A permission request is already pending"))
+                complete(nil, Failure.permissionRequestInProgress)
                 return
             }
             isRequestingPermission = true
             AVAudioApplication.requestRecordPermission { [weak self] granted in
                 DispatchQueue.main.async {
                     self?.isRequestingPermission = false
-                    complete(["permission": granted ? "granted" : "denied"], nil)
+                    complete(Self.permissionPayload(granted), nil)
                 }
             }
         @unknown default:
-            complete(["permission": "denied"], nil)
+            complete(Self.permissionPayload(false), nil)
         }
     }
 
-    private func start(_ params: Any?) throws -> [String: Any] {
-        guard AVAudioApplication.shared.recordPermission == .granted else {
-            throw BridgeFailure(code: "PERMISSION_DENIED", message: "Microphone permission has not been granted")
+    // MARK: - Recording
+
+    private func start(_ params: Any?, completion: @escaping BridgeHost.Completion) {
+        guard hasRecordPermission else {
+            completion(nil, Failure.permissionDenied)
+            return
         }
-        guard recorder == nil else {
-            throw BridgeFailure(code: "RECORDING_ACTIVE", message: "A recording is already in progress")
+        guard recorder == nil, !isStarting else {
+            completion(nil, Failure.recordingActive)
+            return
         }
 
-        let sessionId = UUID().uuidString
-        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("recordings", isDirectory: true)
-        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
-        let url = directory.appendingPathComponent("\(sessionId).m4a")
-
-        let settings: [String: Any] = [
-            AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
-            AVSampleRateKey: 44_100,
-            AVNumberOfChannelsKey: 1,
-            AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
-        ]
-
-        let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
-        try audioSession.setActive(true)
-
-        let recorder = try AVAudioRecorder(url: url, settings: settings)
-        recorder.isMeteringEnabled = true
-        recorder.delegate = self
-
-        let requested = (params as? [String: Any])?["maxDurationMs"] as? Double ?? 30_000
+        let requested = Self.parameter(from: params, "maxDurationMs") as? Double ?? 30_000
         let durationMs = min(max(requested, 1_000), 300_000)
-        guard recorder.record() else {
-            throw BridgeFailure(code: "RECORD_FAILED", message: "Could not start recording")
+        let sessionId = UUID().uuidString
+
+        startGeneration += 1
+        let generation = startGeneration
+        isStarting = true
+
+        // Configuring the category and activating the session block while the
+        // audio session is in use, so both run off the main thread. The
+        // recorder is created only after the session is ready.
+        Task { @MainActor in
+            do {
+                try await Self.activateSession(.recording)
+            } catch {
+                guard self.startIsCurrent(generation, reportingTo: completion) else { return }
+                self.isStarting = false
+                completion(nil, Failure.recordFailed(error))
+                return
+            }
+            guard self.startIsCurrent(generation, reportingTo: completion) else { return }
+            self.isStarting = false
+
+            do {
+                let url = try Self.makeRecordingURL(sessionId: sessionId)
+                let settings: [String: Any] = [
+                    AVFormatIDKey: Int(kAudioFormatMPEG4AAC),
+                    AVSampleRateKey: 44_100,
+                    AVNumberOfChannelsKey: 1,
+                    AVEncoderAudioQualityKey: AVAudioQuality.high.rawValue,
+                ]
+
+                let recorder = try AVAudioRecorder(url: url, settings: settings)
+                recorder.isMeteringEnabled = true
+                recorder.delegate = self
+
+                // record() starts the audio hardware synchronously, so it runs
+                // on the audio queue; the take is kept only if the start was
+                // not cancelled while it was beginning.
+                let started = await Self.performOnAudioQueue { recorder.record() }
+                guard started else { throw Failure.recordingNotStarted }
+                guard self.startGeneration == generation else {
+                    await Self.performOnAudioQueue { recorder.stop() }
+                    try? FileManager.default.removeItem(at: url)
+                    completion(nil, Failure.startCancelled)
+                    return
+                }
+
+                self.recorder = recorder
+                self.sessionId = sessionId
+                self.fileURL = url
+                self.startedAt = Date()
+                self.lastRecording = nil
+                self.scheduleMaxDuration(durationMs: durationMs)
+                self.startLevelUpdates(sessionId: sessionId)
+                NSLog("EARPAGE recording started id=%@ max=%.0fms", sessionId, durationMs)
+                completion(["sessionId": sessionId], nil)
+            } catch let failure as BridgeFailure {
+                completion(nil, failure)
+            } catch {
+                completion(nil, Failure.recordFailed(error))
+            }
         }
+    }
+
+    /// Answers whether `generation` is still the newest start, reporting the
+    /// cancellation to the caller when a newer start or a cancel superseded it.
+    private func startIsCurrent(_ generation: Int, reportingTo completion: @escaping BridgeHost.Completion) -> Bool {
+        guard startGeneration == generation else {
+            completion(nil, Failure.startCancelled)
+            return false
+        }
+        return true
+    }
+
+    private func scheduleMaxDuration(durationMs: Double) {
         let limit = DispatchWorkItem { [weak self] in
             self?.finishAtMaxDuration()
         }
         maxDurationWorkItem = limit
         DispatchQueue.main.asyncAfter(deadline: .now() + durationMs / 1_000, execute: limit)
+    }
 
-        self.recorder = recorder
-        self.sessionId = sessionId
-        self.fileURL = url
-        self.startedAt = Date()
-        self.lastRecording = nil
-        startLevelUpdates(sessionId: sessionId)
-        NSLog("EARPAGE recording started id=%@ max=%.0fms", sessionId, durationMs)
-        return ["sessionId": sessionId]
+    /// Stops the level updates and the max-duration guard.
+    private func stopUpdates() {
+        levelTimer?.invalidate()
+        levelTimer = nil
+        maxDurationWorkItem?.cancel()
+        maxDurationWorkItem = nil
     }
 
     private func stop(_ params: Any?, complete: @escaping BridgeHost.Completion) {
@@ -159,18 +259,18 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
             if let lastRecording {
                 complete(lastRecording.json, nil)
             } else {
-                complete(nil, BridgeFailure(code: "NO_ACTIVE_RECORDING", message: "No recording is in progress"))
+                complete(nil, Failure.noActiveRecording)
             }
             return
         }
 
-        let wanted = (params as? [String: Any])?["sessionId"] as? String ?? ""
+        let wanted = Self.parameter(from: params, "sessionId") as? String ?? ""
         if !wanted.isEmpty, wanted != sessionId {
-            complete(nil, BridgeFailure(code: "NO_ACTIVE_RECORDING", message: "No recording with sessionId \(wanted)"))
+            complete(nil, Failure.unknownRecording(wanted))
             return
         }
         guard pendingStop == nil else {
-            complete(nil, BridgeFailure(code: "STOP_IN_PROGRESS", message: "The recording is already stopping"))
+            complete(nil, Failure.stopInProgress)
             return
         }
 
@@ -187,15 +287,17 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
     }
 
     private func cancel() -> [String: Any] {
-        levelTimer?.invalidate()
-        levelTimer = nil
-        maxDurationWorkItem?.cancel()
-        maxDurationWorkItem = nil
+        // A start or playback waiting for the audio session must not begin
+        // after this.
+        startGeneration += 1
+        isStarting = false
+        _ = stopPlayback()
+        stopUpdates()
         recorder?.stop()
         recorder = nil
         if let pendingStop {
             self.pendingStop = nil
-            pendingStop(nil, BridgeFailure(code: "CANCELLED", message: "The recording was cancelled"))
+            pendingStop(nil, Failure.recordingCancelled)
         }
         if let fileURL { try? FileManager.default.removeItem(at: fileURL) }
         fileURL = nil
@@ -205,34 +307,146 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
         return ["cancelled": true]
     }
 
-    private func play(_ params: Any?) throws -> [String: Any] {
+    // MARK: - Take access
+
+    /// The completed take for a session, for the assessment capability. The
+    /// page only names the session; it never receives this file URL.
+    func recording(for sessionId: String) -> (url: URL, durationMs: Int)? {
+        guard let recording = lastRecording, recording.sessionId == sessionId else { return nil }
+        guard FileManager.default.fileExists(atPath: recording.url.path) else { return nil }
+        return (recording.url, recording.durationMs)
+    }
+
+    // MARK: - Playback
+
+    private func play(_ params: Any?, completion: @escaping BridgeHost.Completion) {
         guard let recording = lastRecording else {
-            throw BridgeFailure(code: "NO_RECORDING", message: "There is no completed recording to play")
+            completion(nil, Failure.noRecording)
+            return
         }
-        let wanted = (params as? [String: Any])?["sessionId"] as? String ?? ""
+        let wanted = Self.parameter(from: params, "sessionId") as? String ?? ""
         if !wanted.isEmpty, wanted != recording.sessionId {
-            throw BridgeFailure(code: "NO_RECORDING", message: "No recording with sessionId \(wanted)")
+            completion(nil, Failure.unknownTake(wanted))
+            return
         }
 
-        stopPlayback()
-        let audioSession = AVAudioSession.sharedInstance()
-        try audioSession.setCategory(.playback, mode: .default)
-        try audioSession.setActive(true)
+        _ = stopPlayback()
+        playGeneration += 1
+        let generation = playGeneration
 
-        let player = try AVAudioPlayer(contentsOf: recording.url)
-        player.delegate = self
-        guard player.play() else {
-            throw BridgeFailure(code: "PLAYBACK_FAILED", message: "Could not play the recording")
+        // Off-main-thread activation keeps the UI responsive; playback starts
+        // after the session is ready instead of after blocking category and
+        // activation calls. A newer play or a stop invalidates this generation.
+        Task { @MainActor in
+            do {
+                try await Self.activateSession(.playback)
+            } catch {
+                guard self.playbackIsCurrent(generation, reportingTo: completion) else { return }
+                completion(nil, Failure.playbackFailed(error))
+                return
+            }
+            guard self.playbackIsCurrent(generation, reportingTo: completion) else { return }
+
+            let player: AVAudioPlayer
+            do {
+                player = try AVAudioPlayer(contentsOf: recording.url)
+            } catch {
+                completion(nil, Failure.playbackFailed(error))
+                return
+            }
+            player.delegate = self
+            self.player = player
+
+            // play() starts the audio hardware synchronously, so it runs on
+            // the audio queue; the result is applied back here.
+            let started = await Self.performOnAudioQueue { player.play() }
+
+            if self.playGeneration != generation {
+                await Self.performOnAudioQueue { player.stop() }
+                completion(nil, Failure.playbackReplaced)
+                return
+            }
+            guard started else {
+                if self.player === player { self.player = nil }
+                completion(nil, Failure.playbackNotStarted)
+                return
+            }
+            completion(["playing": true, "sessionId": recording.sessionId], nil)
         }
-        self.player = player
-        return ["playing": true, "sessionId": recording.sessionId]
+    }
+
+    /// Answers whether `generation` is still the newest playback, reporting the
+    /// replacement to the caller when a newer play or a stop superseded it.
+    private func playbackIsCurrent(_ generation: Int, reportingTo completion: @escaping BridgeHost.Completion) -> Bool {
+        guard playGeneration == generation else {
+            completion(nil, Failure.playbackReplaced)
+            return false
+        }
+        return true
     }
 
     private func stopPlayback() -> [String: Any] {
+        // Invalidate any activation that has not finished yet.
+        playGeneration += 1
         player?.stop()
         player = nil
         return ["stopped": true]
     }
+
+    // MARK: - Audio session
+
+    private static let audioSessionQueue = DispatchQueue(
+        label: "com.deeplex.earpage.audioSession",
+        qos: .userInitiated
+    )
+
+    /// Configuring the category and activating the session block while the
+    /// audio session is in use, so both run serially off the main thread; the
+    /// async activation suspends instead of stalling the caller.
+    private static func activateSession(_ configuration: SessionConfiguration) async throws {
+        let session = AVAudioSession.sharedInstance()
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            audioSessionQueue.async {
+                do {
+                    try session.setCategory(
+                        configuration.category,
+                        mode: configuration.mode,
+                        options: configuration.options
+                    )
+                } catch {
+                    continuation.resume(throwing: error)
+                    return
+                }
+                session.activate(options: []) { _, error in
+                    if let error {
+                        continuation.resume(throwing: error)
+                    } else {
+                        continuation.resume()
+                    }
+                }
+            }
+        }
+    }
+
+    /// Starting a capture or a playback starts the audio hardware synchronously,
+    /// so those calls run here instead of on the main thread.
+    private static func performOnAudioQueue<T: Sendable>(_ work: @escaping @Sendable () -> T) async -> T {
+        await withCheckedContinuation { (continuation: CheckedContinuation<T, Never>) in
+            audioSessionQueue.async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    /// Creates the recordings directory and answers the file for a new take.
+    private static func makeRecordingURL(sessionId: String) throws -> URL {
+        let directory = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("recordings", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        return directory.appendingPathComponent("\(sessionId).m4a")
+    }
+
+    // MARK: - Level updates
 
     private func startLevelUpdates(sessionId: String) {
         levelTimer?.invalidate()
@@ -250,10 +464,7 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
     // MARK: - AVAudioRecorderDelegate
 
     func audioRecorderDidFinishRecording(_ recorder: AVAudioRecorder, successfully flag: Bool) {
-        levelTimer?.invalidate()
-        levelTimer = nil
-        maxDurationWorkItem?.cancel()
-        maxDurationWorkItem = nil
+        stopUpdates()
         self.recorder = nil
 
         let id = sessionId
@@ -267,9 +478,7 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
             if let url { try? FileManager.default.removeItem(at: url) }
             fileURL = nil
             sessionId = nil
-            if let pending {
-                pending(nil, BridgeFailure(code: "RECORD_FAILED", message: "The recording produced no audio"))
-            }
+            pending?(nil, Failure.noAudio)
             return
         }
 
@@ -296,5 +505,43 @@ final class RecorderCapability: NSObject, AVAudioRecorderDelegate, AVAudioPlayer
             bridge.emit("recorder.playback.ended", data: ["sessionId": recording.sessionId])
         }
         self.player = nil
+    }
+
+    // MARK: - Failures
+
+    /// Failures reported to the page, shared so codes and messages stay stable.
+    private enum Failure {
+        static let permissionDenied = BridgeFailure(code: "PERMISSION_DENIED", message: "Microphone permission has not been granted")
+        static let permissionRequestInProgress = BridgeFailure(code: "PERMISSION_REQUEST_IN_PROGRESS", message: "A permission request is already pending")
+        static let recordingActive = BridgeFailure(code: "RECORDING_ACTIVE", message: "A recording is already in progress")
+        static let startCancelled = BridgeFailure(code: "CANCELLED", message: "The recording start was cancelled")
+        static let recordingCancelled = BridgeFailure(code: "CANCELLED", message: "The recording was cancelled")
+        static let recordingNotStarted = BridgeFailure(code: "RECORD_FAILED", message: "Could not start recording")
+        static let noAudio = BridgeFailure(code: "RECORD_FAILED", message: "The recording produced no audio")
+        static let noActiveRecording = BridgeFailure(code: "NO_ACTIVE_RECORDING", message: "No recording is in progress")
+        static let stopInProgress = BridgeFailure(code: "STOP_IN_PROGRESS", message: "The recording is already stopping")
+        static let noRecording = BridgeFailure(code: "NO_RECORDING", message: "There is no completed recording to play")
+        static let playbackReplaced = BridgeFailure(code: "PLAYBACK_FAILED", message: "Playback was replaced")
+        static let playbackNotStarted = BridgeFailure(code: "PLAYBACK_FAILED", message: "Could not play the recording")
+
+        static func unavailable(_ subject: String) -> BridgeFailure {
+            BridgeFailure(code: "INTERNAL", message: "\(subject) unavailable")
+        }
+
+        static func recordFailed(_ error: Error) -> BridgeFailure {
+            BridgeFailure(code: "RECORD_FAILED", message: error.localizedDescription)
+        }
+
+        static func playbackFailed(_ error: Error) -> BridgeFailure {
+            BridgeFailure(code: "PLAYBACK_FAILED", message: error.localizedDescription)
+        }
+
+        static func unknownRecording(_ sessionId: String) -> BridgeFailure {
+            BridgeFailure(code: "NO_ACTIVE_RECORDING", message: "No recording with sessionId \(sessionId)")
+        }
+
+        static func unknownTake(_ sessionId: String) -> BridgeFailure {
+            BridgeFailure(code: "NO_RECORDING", message: "No recording with sessionId \(sessionId)")
+        }
     }
 }
